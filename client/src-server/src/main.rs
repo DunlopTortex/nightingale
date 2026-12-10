@@ -35,6 +35,7 @@ struct Args {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), String> {
     let args = Args::parse();
+
     let data = args
         .data
         .as_deref()
@@ -51,6 +52,9 @@ async fn main() -> Result<(), String> {
     }
 
     let _ = dotenvy_quiet();
+    if !server::admin_auth_configured() {
+        return Err("Set NIGHTINGALE_ADMIN_PASSWORD to a strong password of at least 16 bytes before starting the server".into());
+    }
 
     logging::init();
 

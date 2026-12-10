@@ -1,4 +1,6 @@
+mod admin;
 mod backgrounds;
+pub use admin::configured as admin_auth_configured;
 mod bootstrap;
 mod commands;
 mod events;
@@ -39,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/media/:hash/:kind", get(media::handle_hashed))
         .route("/ws", any(ws::handle_upgrade))
         .fallback(static_files::handle)
+        .layer(middleware::from_fn_with_state(state.clone(), admin::require_admin))
         .with_state(state)
 }
 
@@ -49,7 +52,7 @@ pub fn remote_router(state: AppState) -> Router {
         .route("/", get(|| async { axum::response::Redirect::to("/q") }))
         .route("/api/cmd/:name", post(commands::handle_remote_cmd))
         .route("/api/asset", get(media::handle_remote_asset))
-        .route("/ws", any(ws::handle_upgrade))
+        .route("/ws", any(ws::handle_guest_upgrade))
         .fallback(static_files::handle)
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -14,12 +14,33 @@ use crate::state::AppState;
 
 pub(crate) async fn handle_upgrade(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    upgrade.on_upgrade(move |socket| run(state, socket))
+    upgrade_for_role(state, headers, upgrade, true)
 }
 
-async fn run(state: AppState, socket: WebSocket) {
+pub(crate) async fn handle_guest_upgrade(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> impl IntoResponse {
+    upgrade_for_role(state, headers, upgrade, false)
+}
+
+fn upgrade_for_role(state: AppState, headers: axum::http::HeaderMap, upgrade: WebSocketUpgrade, admin: bool) -> axum::response::Response {
+    use axum::http::StatusCode;
+    if let Some(origin) = headers.get("origin") {
+        let host = headers.get("host").and_then(|v| v.to_str().ok());
+        let valid = origin.to_str().ok().and_then(|v| v.strip_prefix("https://").or_else(|| v.strip_prefix("http://"))) == host && host.is_some();
+        if !valid {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    upgrade.max_message_size(256 * 1024).max_frame_size(256 * 1024).on_upgrade(move |socket| run(state, socket, admin)).into_response()
+}
+
+async fn run(state: AppState, socket: WebSocket, admin: bool) {
     let client_id = next_client_id();
     tracing::debug!(%client_id, "ws connected");
 
@@ -42,6 +63,7 @@ async fn run(state: AppState, socket: WebSocket) {
             loop {
                 match events.recv().await {
                     Ok(envelope) => {
+                        if !admin && !guest_event(&envelope.r#type) { continue; }
                         let Ok(text) = serde_json::to_string(&envelope) else {
                             continue;
                         };
@@ -66,7 +88,7 @@ async fn run(state: AppState, socket: WebSocket) {
             while let Some(msg) = receiver.next().await {
                 let Ok(msg) = msg else { break };
                 if let Message::Text(text) = msg {
-                    handle_client_message(&state, client_id, &text).await;
+                    handle_client_message(&state, client_id, &text, admin).await;
                 } else if let Message::Close(_) = msg {
                     break;
                 }
@@ -140,9 +162,9 @@ struct DenyMessage {
     reason: &'static str,
 }
 
-async fn handle_client_message(state: &AppState, client_id: ClientId, raw: &str) {
+async fn handle_client_message(state: &AppState, client_id: ClientId, raw: &str, admin: bool) {
     let Ok(frame) = serde_json::from_str::<ClientFrame>(raw) else {
-        tracing::trace!("dropping malformed ws frame: {raw}");
+        tracing::trace!("dropping malformed ws frame");
         return;
     };
 
@@ -185,7 +207,7 @@ async fn handle_client_message(state: &AppState, client_id: ClientId, raw: &str)
             let next = state
                 .jukebox
                 .mutate(|s| {
-                    if s.controller.is_none() || force {
+                    if s.controller.is_none() || (force && admin) {
                         s.controller = Some(client_id);
                     }
                     if s.controller != Some(client_id) {
@@ -213,8 +235,11 @@ async fn handle_client_message(state: &AppState, client_id: ClientId, raw: &str)
             let next = state
                 .jukebox
                 .mutate(|s| {
+                    if s.controller != Some(client_id) && s.mic_owner != Some(client_id) {
+                        return;
+                    }
                     if delta.is_negative() {
-                        let mag = (-delta) as u32;
+                        let mag = delta.unsigned_abs();
                         s.score = s.score.saturating_sub(mag);
                     } else {
                         s.score = s.score.saturating_add(delta as u32);
@@ -246,4 +271,19 @@ fn apply_patch(state: &mut JukeboxState, patch: JukeboxPatch) {
 
 fn broadcast_jukebox(state: &AppState, snapshot: &JukeboxState) {
     state.events.emit("jukebox", snapshot);
+}
+
+fn guest_event(name: &str) -> bool {
+    matches!(name, "jukebox" | "jukebox.deny" | "playback-queue-changed" | "playback-status-changed" | "playback-progress-changed" | "playback-options-changed" | "playback-control-requested" | "playback-session-changed")
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::guest_event;
+    #[test]
+    fn guest_events_are_allowlisted() {
+        assert!(guest_event("playback-queue-changed"));
+        assert!(!guest_event("config-changed"));
+        assert!(!guest_event("unknown"));
+    }
 }
